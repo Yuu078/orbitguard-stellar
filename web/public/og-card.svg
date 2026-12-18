@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630">
+  <rect width="1200" height="630" fill="#0E1B2E"/>
+  <rect x="64" y="64" width="1072" height="502" rx="12" fill="#152740" stroke="#294366" stroke-width="2"/>
+  <rect x="112" y="128" width="18" height="72" fill="#0B5FFF"/>
+  <text x="150" y="178" font-family="sans-serif" font-size="52" font-weight="600" fill="#F3F6FA">OrbitGuard</text>
+  <text x="112" y="250" font-family="sans-serif" font-size="30" font-weight="400" fill="#B6C6DC">Delegated AI-Agent Treasury &amp; Policy Guard on Stellar Soroban</text>
+  <text x="112" y="340" font-family="monospace" font-size="22" fill="#8FB3FF">Per-TX Caps  |  Rolling Ledger Windows  |  Recipient Allowlists  |  Emergency Freeze</text>
+  <rect x="112" y="420" width="976" height="80" rx="8" fill="#0E1B2E" stroke="#294366" stroke-width="1.5"/>
+  <text x="140" y="468" font-family="monospace" font-size="22" fill="#F3F6FA">Stellar Testnet SAC Treasury  /  Model Context Protocol (MCP) Ready</text>
+</svg>

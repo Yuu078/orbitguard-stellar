@@ -1,0 +1,51 @@
+{
+  "network": "testnet",
+  "rpcUrl": "https://soroban-testnet.stellar.org",
+  "networkPassphrase": "Test SDF Network ; September 2015",
+  "explorerBase": "https://stellar.expert/explorer/testnet",
+  "contractId": "CDC2TFZIWVS4YWT7YD76PT2WFN4OYPBAEKNN6BXPJWYOLAYP22DHPWOS",
+  "wasmHash": "1ad38489e0eb61f97bff9cbd94ed9fa1392a51472acd7ea5fa42a01f3bdff534",
+  "xlmSacId": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+  "ownerPublic": "GDF3DZVXILTLZ2UI5TAF6E5XWOKG6RBGVEBB7LBFQEMZ5AZX3QSUFJ3A",
+  "agentPublic": "GBPCESZCIEZUPHNO3FM3Z5EU7DWHFU5E47YTNXIGO54B3ZAFHTLEFUA6",
+  "recipientPublic": "GBOMI6ZAFD6P54X2OVZ7VQDQAHOM7NH6MF3F62AXUNGH7GAZX6MIJE3H",
+  "expiresAtLedger": 6461281,
+  "txs": [
+    {
+      "label": "Deploy OrbitGuard Contract",
+      "hash": "f1605f522d899b76f51841f5e23192af100046c4da1215b5457209519e6bc8e3",
+      "status": "SUCCESS",
+      "ledger": 6311281
+    },
+    {
+      "label": "init_vault (owner + native XLM SAC)",
+      "hash": "21314880791be7239972a10bf5cebc72bb48c5331993dc704985b1405b1cea5d",
+      "status": "SUCCESS",
+      "ledger": 6311283
+    },
+    {
+      "label": "deposit (25.0 XLM SAC into vault)",
+      "hash": "26132820aaaa847e85d2fb107ade53dabcd0dd80d06ff4fc9eeb35f5c106bccc",
+      "status": "SUCCESS",
+      "ledger": 6311285
+    },
+    {
+      "label": "upsert_agent_policy (5 XLM/tx, 12 XLM/720 ledgers)",
+      "hash": "961b8e1ad1baf083ddbf42d654cba1bd803e7edc412f6a8b61773d7879540e9e",
+      "status": "SUCCESS",
+      "ledger": 6311287
+    },
+    {
+      "label": "execute_guarded_spend (2.5 XLM valid agent spend)",
+      "hash": "a430fa6e3d241594de66bff6fe6158afd342fc812520f5911a4b5c43102cee6c",
+      "status": "SUCCESS",
+      "ledger": 6311289
+    }
+  ],
+  "overLimitPreviewCheck": {
+    "amountStroops": 90000000,
+    "rejected": true,
+    "error": "Error(Contract, #11): escalating Ok(ScErrorType::Contract) frame-exit to Err"
+  },
+  "vaultStateRaw": "{\"agent_count\":1,\"balance\":\"225000000\",\"config\":{\"created_ledger\":6311283,\"frozen\":false,\"owner\":\"GDF3DZVXILTLZ2UI5TAF6E5XWOKG6RBGVEBB7LBFQEMZ5AZX3QSUFJ3A\",\"token\":\"CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC\",\"total_spent\":\"25000000\",\"tx_count\":1},\"current_ledger\":6311289}"
+}
