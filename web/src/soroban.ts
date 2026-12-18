@@ -66,6 +66,11 @@ export interface PreviewResult {
   errorCode?: number;
   errorName?: string;
   detail: string;
+  latencyMs: number;
+  requestedStroops: bigint;
+  rawDiagnostic: string;
+  agent: string;
+  recipient: string;
 }
 
 export interface LiveTxRecord {
@@ -234,6 +239,7 @@ export async function simulatePreviewSpend(
 ): Promise<PreviewResult> {
   const server = getRpcServer();
   const reader = sourcePubHint || deployment.ownerPublic || Keypair.random().publicKey();
+  const startedAt = performance.now();
 
   try {
     const retval = await simulateReadCall(server, reader, contractId, "preview_spend", [
@@ -241,13 +247,20 @@ export async function simulatePreviewSpend(
       new Address(recipientAddr).toScVal(),
       nativeToScVal(amountStroops, { type: "i128" }),
     ]);
+    const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
     const remaining = BigInt(retval ?? 0);
     return {
       allowed: true,
       remainingStroops: remaining,
       detail: `Allowed on Soroban RPC simulation. Remaining rolling window quota after execution: ${stroopsToXlm(remaining)} XLM.`,
+      latencyMs,
+      requestedStroops: amountStroops,
+      rawDiagnostic: `Ok(I128(${remaining.toString()}))`,
+      agent: agentAddr,
+      recipient: recipientAddr,
     };
   } catch (err) {
+    const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
     const msg = err instanceof Error ? err.message : String(err);
     const parsed = parseContractError(msg);
     return {
@@ -255,6 +268,11 @@ export async function simulatePreviewSpend(
       errorCode: parsed.errorCode,
       errorName: parsed.errorName,
       detail: parsed.detail,
+      latencyMs,
+      requestedStroops: amountStroops,
+      rawDiagnostic: msg,
+      agent: agentAddr,
+      recipient: recipientAddr,
     };
   }
 }
@@ -362,7 +380,8 @@ export interface EphemeralSandboxResult {
 }
 
 export async function runEphemeralSandbox(
-  onStep: (msg: string) => void
+  onStep: (msg: string) => void,
+  onKeys?: (keys: { ownerPublic: string; agentPublic: string; recipientPublic: string }) => void
 ): Promise<EphemeralSandboxResult> {
   if (!deployment.wasmHash) {
     throw new Error("WASM hash missing in deployment manifest.");
@@ -371,14 +390,22 @@ export async function runEphemeralSandbox(
   const ownerKp = Keypair.random();
   const agentKp = Keypair.random();
   const recipientKp = Keypair.random();
+  if (onKeys) {
+    onKeys({
+      ownerPublic: ownerKp.publicKey(),
+      agentPublic: agentKp.publicKey(),
+      recipientPublic: recipientKp.publicKey(),
+    });
+  }
   const txs: LiveTxRecord[] = [];
 
-  onStep(`Funding 3 ephemeral Testnet accounts via Friendbot (${shortAddr(ownerKp.publicKey())}, ${shortAddr(agentKp.publicKey())}, ${shortAddr(recipientKp.publicKey())})...`);
+  onStep(`Generated 3 ephemeral keypairs & requesting Friendbot Testnet XLM (${shortAddr(ownerKp.publicKey())}, ${shortAddr(agentKp.publicKey())}, ${shortAddr(recipientKp.publicKey())})...`);
   await Promise.all([
     fundViaFriendbot(ownerKp.publicKey()),
     fundViaFriendbot(agentKp.publicKey()),
     fundViaFriendbot(recipientKp.publicKey()),
   ]);
+  onStep("Friendbot funded all 3 Testnet accounts (HTTP 200).");
 
   onStep("Deploying personal OrbitGuard contract from verified Testnet WASM hash...");
   const salt = new Uint8Array(32);

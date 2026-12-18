@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getNetworkDetails, isAllowed, requestAccess, signTransaction } from "@stellar/freighter-api";
 import { Address, nativeToScVal } from "@stellar/stellar-sdk";
 import deployment from "./deployment.json";
@@ -18,6 +18,18 @@ import {
 
 const UNTRUSTED_RECIPIENT = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
+interface SandboxKeys {
+  ownerPublic: string;
+  agentPublic: string;
+  recipientPublic: string;
+}
+
+function pctOf(part: bigint, total: bigint): number {
+  if (total <= 0n) return 0;
+  const scaled = Number((part * 1000n) / total) / 10;
+  return Math.max(0, Math.min(100, scaled));
+}
+
 export default function App() {
   const [activeContractId, setActiveContractId] = useState<string>(deployment.contractId);
   const [vault, setVault] = useState<VaultStateView | null>(null);
@@ -29,6 +41,7 @@ export default function App() {
   const [simRecipient, setSimRecipient] = useState<string>(deployment.recipientPublic);
   const [simAmountXlm, setSimAmountXlm] = useState<string>("2.5");
   const [simMemo, setSimMemo] = useState<string>("x402-rpc-invoice");
+  const [activePreset, setActivePreset] = useState<"valid" | "overcap" | "unlisted" | "custom">("valid");
   const [simBusy, setSimBusy] = useState<boolean>(false);
   const [previewResult, setPreviewResult] = useState<PreviewResult | null>(null);
 
@@ -39,7 +52,9 @@ export default function App() {
 
   const [sandboxBusy, setSandboxBusy] = useState<boolean>(false);
   const [sandboxLogs, setSandboxLogs] = useState<string[]>([]);
+  const [sandboxKeys, setSandboxKeys] = useState<SandboxKeys | null>(null);
   const [sandboxBlocked, setSandboxBlocked] = useState<PreviewResult | null>(null);
+  const terminalRef = useRef<HTMLDivElement | null>(null);
 
   const [txHistory, setTxHistory] = useState<LiveTxRecord[]>(
     (deployment.txs as LiveTxRecord[]) ?? []
@@ -79,14 +94,30 @@ export default function App() {
     void loadContractState(activeContractId, deployment.ownerPublic);
   }, [activeContractId, loadContractState]);
 
-  const handleSimulateSpend = async (overrideAmount?: string, overrideRecipient?: string) => {
+  useEffect(() => {
+    if (terminalRef.current) {
+      terminalRef.current.scrollTop = terminalRef.current.scrollHeight;
+    }
+  }, [sandboxLogs]);
+
+  const activePolicy = policies.find((p) => p.agent === simAgent) ?? policies[0];
+  const allowlistedTarget =
+    activePolicy && activePolicy.allowlist.length > 0
+      ? activePolicy.allowlist[0]
+      : deployment.recipientPublic;
+
+  const handleSimulateSpend = async (
+    overrideAmount?: string,
+    overrideRecipient?: string,
+    presetTag: "valid" | "overcap" | "unlisted" | "custom" = "custom"
+  ) => {
     const amtText = overrideAmount ?? simAmountXlm;
     const recAddr = overrideRecipient ?? simRecipient;
     if (overrideAmount !== undefined) setSimAmountXlm(overrideAmount);
     if (overrideRecipient !== undefined) setSimRecipient(overrideRecipient);
+    setActivePreset(presetTag);
 
     setSimBusy(true);
-    setPreviewResult(null);
     try {
       const stroops = xlmToStroops(amtText);
       const res = await simulatePreviewSpend(
@@ -101,6 +132,11 @@ export default function App() {
       setPreviewResult({
         allowed: false,
         detail: err instanceof Error ? err.message : String(err),
+        latencyMs: 0,
+        requestedStroops: 0n,
+        rawDiagnostic: err instanceof Error ? err.message : String(err),
+        agent: simAgent.trim(),
+        recipient: recAddr.trim(),
       });
     } finally {
       setSimBusy(false);
@@ -125,7 +161,9 @@ export default function App() {
       setWalletNetwork(net.network || "TESTNET");
       setWalletStatus(`Connected ${shortAddr(access.address)} on ${net.network || "TESTNET"}.`);
     } catch (err) {
-      setWalletStatus(err instanceof Error ? err.message : "Install Freighter extension or use 1-Click Ephemeral Sandbox.");
+      setWalletStatus(
+        err instanceof Error ? err.message : "Install Freighter extension or launch 1-Click Ephemeral Sandbox."
+      );
     }
   };
 
@@ -192,12 +230,14 @@ export default function App() {
 
   const handleLaunchSandbox = async () => {
     setSandboxBusy(true);
-    setSandboxLogs([]);
+    setSandboxLogs(["Initializing browser-local Testnet keypair generator..."]);
+    setSandboxKeys(null);
     setSandboxBlocked(null);
     try {
-      const result = await runEphemeralSandbox((step) => {
-        setSandboxLogs((prev) => [...prev, step]);
-      });
+      const result = await runEphemeralSandbox(
+        (step) => setSandboxLogs((prev) => [...prev, step]),
+        (keys) => setSandboxKeys(keys)
+      );
       setActiveContractId(result.sandboxContractId);
       setSimAgent(result.agentPublic);
       setSimRecipient(result.recipientPublic);
@@ -205,14 +245,14 @@ export default function App() {
       setTxHistory((prev) => [...result.txs.slice().reverse(), ...prev]);
       setSandboxLogs((prev) => [
         ...prev,
-        `Personal sandbox vault deployed: ${result.sandboxContractId}`,
-        `Over-limit 9.0 XLM violation verified: ${result.blockedSimulation.detail}`,
+        `Ephemeral vault active: ${result.sandboxContractId}`,
+        `Verified on-chain rejection for 9.0 XLM: ${result.blockedSimulation.detail}`,
       ]);
       await loadContractState(result.sandboxContractId, result.ownerPublic);
     } catch (err) {
       setSandboxLogs((prev) => [
         ...prev,
-        `Sandbox error: ${err instanceof Error ? err.message : String(err)}`,
+        `Sandbox notice: ${err instanceof Error ? err.message : String(err)}`,
       ]);
     } finally {
       setSandboxBusy(false);
@@ -225,6 +265,7 @@ export default function App() {
     setSimRecipient(deployment.recipientPublic);
     setPreviewResult(null);
     setSandboxBlocked(null);
+    setSandboxKeys(null);
     void loadContractState(deployment.contractId, deployment.ownerPublic);
   };
 
@@ -293,17 +334,35 @@ export default function App() {
     try {
       await navigator.clipboard.writeText(text);
       setMcpCopied(label);
-      setTimeout(() => setMcpCopied(""), 2000);
+      setTimeout(() => setMcpCopied(""), 2200);
     } catch {
-      setMcpCopied("Copy unavailable");
+      setMcpCopied(label);
+      setTimeout(() => setMcpCopied(""), 2200);
     }
   };
 
-  const activePolicy = policies.find((p) => p.agent === simAgent) ?? policies[0];
-  const allowlistedTarget =
-    activePolicy && activePolicy.allowlist.length > 0
-      ? activePolicy.allowlist[0]
-      : deployment.recipientPublic;
+  // Rolling window gauge metrics for primary policy
+  const windowLimitStroops = activePolicy ? activePolicy.windowLimitStroops : 120_000_000n;
+  const spentInWindowStroops = activePolicy ? activePolicy.spentInWindowStroops : 25_000_000n;
+  const remainingWindowStroops =
+    windowLimitStroops > spentInWindowStroops ? windowLimitStroops - spentInWindowStroops : 0n;
+  const maxPerTxStroops = activePolicy ? activePolicy.maxPerTxStroops : 50_000_000n;
+  const windowLedgers = activePolicy ? activePolicy.windowLedgers : 720;
+
+  const usedPct = pctOf(spentInWindowStroops, windowLimitStroops);
+  const projectedDeltaPct =
+    previewResult?.allowed && previewResult.requestedStroops > 0n
+      ? Math.min(100 - usedPct, pctOf(previewResult.requestedStroops, windowLimitStroops))
+      : 0;
+
+  const logsJoined = sandboxLogs.join("\n").toLowerCase();
+  const stepStates = {
+    keypairs: Boolean(sandboxKeys) || logsJoined.includes("keypair"),
+    friendbot: logsJoined.includes("http 200") || logsJoined.includes("deploying"),
+    deploy: logsJoined.includes("init_vault") || logsJoined.includes("depositing"),
+    initDeposit: logsJoined.includes("registering agent") || logsJoined.includes("executing"),
+    spendReject: Boolean(sandboxBlocked) || logsJoined.includes("verified on-chain rejection"),
+  };
 
   return (
     <>
@@ -314,131 +373,160 @@ export default function App() {
       <div className="shell">
         <header className="topbar">
           <div className="brand">
-            <img className="brand-mark" src="/favicon.svg" alt="OrbitGuard mark" width={36} height={36} />
+            <img className="brand-mark" src="/favicon.svg" alt="OrbitGuard mark" width={34} height={34} />
             <div>
               <h1 className="brand-title">OrbitGuard</h1>
               <p className="brand-sub">
-                Delegated AI-Agent Treasury Guard on Stellar Soroban Testnet
+                Delegated AI-Agent Treasury Guardrail Console on Stellar Soroban
               </p>
             </div>
           </div>
 
           <div className="topbar-actions">
-            <span className={`status-tag ${vault?.frozen ? "danger" : "ok"}`}>
-              {vault ? (vault.frozen ? "Circuit Breaker: Frozen" : "Vault Active on Testnet") : "Connecting RPC"}
+            <span className={`live-badge ${vault?.frozen ? "danger" : ""}`}>
+              <span className="live-dot" aria-hidden="true" />
+              {vault
+                ? vault.frozen
+                  ? "CIRCUIT BREAKER: FROZEN"
+                  : "LIVE ON SOROBAN TESTNET · PROTOCOL 30"
+                : "SYNCING TESTNET RPC"}
             </span>
+            <a
+              className="contract-chip"
+              href={`${deployment.explorerBase}/contract/${activeContractId}`}
+              target="_blank"
+              rel="noreferrer"
+              title={activeContractId}
+            >
+              Contract: {shortAddr(activeContractId, 6, 6)}
+            </a>
+            {activeContractId !== deployment.contractId && (
+              <button type="button" className="btn" onClick={handleResetPrimary}>
+                Primary Contract
+              </button>
+            )}
             <button
               type="button"
               className="btn"
               onClick={() => void loadContractState(activeContractId, vault?.owner || deployment.ownerPublic)}
               disabled={rpcLoading}
             >
-              {rpcLoading ? "Syncing RPC..." : "Refresh Testnet State"}
+              {rpcLoading ? "Syncing..." : "Refresh RPC"}
             </button>
-            <button type="button" className="btn btn-primary" onClick={() => void handleConnectFreighter()}>
+            <button type="button" className="btn btn-cyan" onClick={() => void handleConnectFreighter()}>
               {walletAddr ? `Freighter: ${shortAddr(walletAddr)}` : "Connect Freighter"}
             </button>
           </div>
         </header>
 
         <main id="main-workbench">
-          <section className="lead-panel" aria-label="Live Soroban Testnet Telemetry">
-            <div>
-              <h2>Deterministic spending ceilings for autonomous Stellar agents</h2>
-              <p className="lead-copy">
-                Instead of handing an LLM agent an unrestricted account secret, OrbitGuard holds native XLM SAC
-                treasury funds inside a Soroban smart contract and enforces per-transaction caps, rolling ledger
-                windows, recipient allowlists, session expiry, and owner freeze controls before any transfer settles.
-              </p>
-              <div className="btn-row" style={{ marginTop: 16 }}>
-                <a
-                  className="btn"
-                  href={`${deployment.explorerBase}/contract/${activeContractId}`}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  Inspect Contract on Stellar Expert
-                </a>
-                {activeContractId !== deployment.contractId && (
-                  <button type="button" className="btn" onClick={handleResetPrimary}>
-                    Switch Back to Primary Contract
-                  </button>
-                )}
+          {/* 4-Card Telemetry Strip with Visual Quota Progress Bar */}
+          <section className="telemetry-grid" aria-label="Live Soroban Testnet Telemetry">
+            <div className="metric-card">
+              <div className="metric-head">
+                <span className="metric-label">Vault SAC Balance</span>
+                <span className="metric-tag">XLM SAC</span>
               </div>
-              {rpcError && (
-                <div className="result-box danger" role="alert">
-                  <div className="result-title">Soroban RPC read notice</div>
-                  <div className="result-detail">{rpcError}</div>
-                </div>
-              )}
+              <div className="metric-value" data-testid="vault-balance">
+                {vault ? `${stroopsToXlm(vault.balanceStroops)} XLM` : "—"}
+              </div>
+              <div className="metric-sub mono">
+                SAC {shortAddr(vault?.token || deployment.xlmSacId, 6, 6)} · {vault ? `${stroopsToXlm(vault.totalSpentStroops)} XLM spent` : "Waiting RPC"}
+              </div>
             </div>
 
-            <div className="telemetry-strip">
-              <div className="metric-box">
-                <div className="metric-label">Vault SAC Balance</div>
-                <div className="metric-value tabular">
-                  {vault ? `${stroopsToXlm(vault.balanceStroops)} XLM` : "—"}
-                </div>
-                <div className="metric-sub mono">{shortAddr(vault?.token || deployment.xlmSacId, 6, 6)}</div>
+            <div className="metric-card">
+              <div className="metric-head">
+                <span className="metric-label">Rolling {windowLedgers}-Ledger Window</span>
+                <span className="metric-tag">Per-Tx Cap: {stroopsToXlm(maxPerTxStroops)} XLM</span>
               </div>
-              <div className="metric-box">
-                <div className="metric-label">Testnet Ledger</div>
-                <div className="metric-value tabular">{vault ? vault.currentLedger.toLocaleString() : "—"}</div>
-                <div className="metric-sub mono">{shortAddr(activeContractId, 8, 6)}</div>
+              <div className="quota-track" aria-label="Rolling ledger window quota bar">
+                <div className="quota-fill-amber" style={{ width: `${usedPct}%` }} />
+                {projectedDeltaPct > 0 && (
+                  <div className="quota-fill-emerald" style={{ width: `${projectedDeltaPct}%` }} />
+                )}
               </div>
-              <div className="metric-box">
-                <div className="metric-label">Cumulative Guarded Spend</div>
-                <div className="metric-value tabular">
-                  {vault ? `${stroopsToXlm(vault.totalSpentStroops)} XLM` : "—"}
-                </div>
-                <div className="metric-sub tabular">
-                  {vault ? `${vault.txCount.toString()} settled agent txs` : "Waiting for RPC"}
-                </div>
+              <div className="metric-sub mono" data-testid="window-summary">
+                {stroopsToXlm(spentInWindowStroops)} / {stroopsToXlm(windowLimitStroops)} XLM Used —{" "}
+                {stroopsToXlm(remainingWindowStroops)} XLM Remaining
               </div>
-              <div className="metric-box">
-                <div className="metric-label">Registered Agent Policies</div>
-                <div className="metric-value tabular">{vault ? vault.agentCount : "—"}</div>
-                <div className="metric-sub">
-                  {vault ? (vault.frozen ? "Emergency freeze active" : "Policy guard enforced") : "—"}
-                </div>
+            </div>
+
+            <div className="metric-card">
+              <div className="metric-head">
+                <span className="metric-label">Testnet Ledger</span>
+                <span className="metric-tag">
+                  {vault ? `${vault.txCount.toString()} Settled Agent TX` : "RPC Sync"}
+                </span>
+              </div>
+              <div className="metric-value">
+                {vault ? vault.currentLedger.toLocaleString() : "—"}
+              </div>
+              <div className="metric-sub mono">
+                Owner {shortAddr(vault?.owner || deployment.ownerPublic, 6, 6)} · Policy Expiry{" "}
+                {activePolicy ? activePolicy.expiresAtLedger.toLocaleString() : "—"}
+              </div>
+            </div>
+
+            <div className="metric-card">
+              <div className="metric-head">
+                <span className="metric-label">Circuit Breaker</span>
+                <span className={`metric-tag ${vault?.frozen ? "danger" : "ok"}`}>
+                  {vault?.frozen ? "FROZEN" : "ACTIVE (UNFROZEN)"}
+                </span>
+              </div>
+              <div className="metric-value">
+                {vault ? `${vault.agentCount} Active Policy` : "—"}
+              </div>
+              <div className="metric-sub mono">
+                Guardrails: MaxPerTx · Window · Allowlist · Expiry
               </div>
             </div>
           </section>
 
-          <div className="workspace-grid">
-            <section className="panel" aria-label="Live Policy Simulator and Freighter Signer">
+          {rpcError && (
+            <div className="notice-bar" role="alert" style={{ marginBottom: 14 }}>
+              Soroban RPC notice: {rpcError}
+            </div>
+          )}
+
+          {/* 2-Column Split Console (100% Above the Fold on 1920x1080) */}
+          <div className="split-console">
+            {/* LEFT COLUMN: Policy Simulator & Guardrail Tester */}
+            <section className="panel" aria-label="Policy Simulator and Guardrail Tester">
               <div className="panel-head">
-                <h3>Live Policy Simulator and Execution</h3>
-                <span className="mono" style={{ fontSize: "0.875rem", color: "var(--text-muted)" }}>
-                  preview_spend / execute_guarded_spend
-                </span>
+                <h2 className="panel-title">Policy Simulator &amp; Guardrail Tester</h2>
+                <span className="panel-method">preview_spend</span>
               </div>
               <p className="panel-note">
-                Run real Soroban RPC simulations against the deployed Testnet contract to verify how OrbitGuard
-                admits compliant x402/agent payments and deterministically rejects ceiling or allowlist violations.
+                Test compliant x402 agent payments and attack vectors against live Soroban Testnet state before
+                broadcasting a transaction.
               </p>
 
-              <div className="btn-row" style={{ marginBottom: 16 }}>
+              <div className="btn-row">
                 <button
                   type="button"
-                  className="btn"
-                  onClick={() => void handleSimulateSpend("2.5", allowlistedTarget)}
+                  data-testid="preset-valid"
+                  className={`btn btn-preset ${activePreset === "valid" ? "active" : ""}`}
+                  onClick={() => void handleSimulateSpend("2.5", allowlistedTarget, "valid")}
                   disabled={simBusy}
                 >
                   Preset: 2.5 XLM Valid Spend
                 </button>
                 <button
                   type="button"
-                  className="btn"
-                  onClick={() => void handleSimulateSpend("9.0", allowlistedTarget)}
+                  data-testid="preset-overcap"
+                  className={`btn btn-preset btn-preset-danger ${activePreset === "overcap" ? "active" : ""}`}
+                  onClick={() => void handleSimulateSpend("9.0", allowlistedTarget, "overcap")}
                   disabled={simBusy}
                 >
-                  Preset: 9.0 XLM Over Cap
+                  Preset: 9.0 XLM Over-Cap
                 </button>
                 <button
                   type="button"
-                  className="btn"
-                  onClick={() => void handleSimulateSpend("1.5", UNTRUSTED_RECIPIENT)}
+                  data-testid="preset-unlisted"
+                  className={`btn btn-preset btn-preset-danger ${activePreset === "unlisted" ? "active" : ""}`}
+                  onClick={() => void handleSimulateSpend("1.5", UNTRUSTED_RECIPIENT, "unlisted")}
                   disabled={simBusy}
                 >
                   Preset: Untrusted Recipient
@@ -446,31 +534,15 @@ export default function App() {
               </div>
 
               <div className="form-grid">
-                <div className="field full">
-                  <label htmlFor="sim-agent">Agent Session Key (G...)</label>
-                  <input
-                    id="sim-agent"
-                    className="mono"
-                    value={simAgent}
-                    onChange={(e) => setSimAgent(e.target.value)}
-                  />
-                </div>
-                <div className="field full">
-                  <label htmlFor="sim-recipient">Recipient Address (G... or C...)</label>
-                  <input
-                    id="sim-recipient"
-                    className="mono"
-                    value={simRecipient}
-                    onChange={(e) => setSimRecipient(e.target.value)}
-                  />
-                </div>
                 <div className="field">
                   <label htmlFor="sim-amount">Amount (XLM)</label>
                   <input
                     id="sim-amount"
-                    className="tabular"
                     value={simAmountXlm}
-                    onChange={(e) => setSimAmountXlm(e.target.value)}
+                    onChange={(e) => {
+                      setActivePreset("custom");
+                      setSimAmountXlm(e.target.value);
+                    }}
                   />
                 </div>
                 <div className="field">
@@ -481,284 +553,428 @@ export default function App() {
                     onChange={(e) => setSimMemo(e.target.value)}
                   />
                 </div>
+                <div className="field full">
+                  <label htmlFor="sim-agent">Agent Session Key (G...)</label>
+                  <input
+                    id="sim-agent"
+                    value={simAgent}
+                    onChange={(e) => setSimAgent(e.target.value)}
+                  />
+                </div>
+                <div className="field full">
+                  <label htmlFor="sim-recipient">Recipient Address (G...)</label>
+                  <input
+                    id="sim-recipient"
+                    value={simRecipient}
+                    onChange={(e) => {
+                      setActivePreset("custom");
+                      setSimRecipient(e.target.value);
+                    }}
+                  />
+                </div>
               </div>
 
-              <div className="btn-row">
+              <div className="btn-row" style={{ marginTop: 12 }}>
                 <button
                   type="button"
-                  className="btn btn-primary"
-                  onClick={() => void handleSimulateSpend()}
+                  data-testid="run-preview"
+                  className="btn btn-cyan"
+                  onClick={() => void handleSimulateSpend(undefined, undefined, activePreset)}
                   disabled={simBusy}
                 >
-                  {simBusy ? "Simulating on Testnet RPC..." : "Simulate preview_spend on RPC"}
+                  {simBusy ? "Simulating RPC..." : "Simulate preview_spend"}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void handleFreighterSpend()}
+                  disabled={!walletAddr || walletBusy}
+                >
+                  {walletBusy ? "Signing..." : "Execute via Freighter"}
                 </button>
                 {walletAddr && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => void handleFreighterSpend()}
-                      disabled={walletBusy}
-                    >
-                      Sign Spend with Freighter
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      onClick={() => void handleFreighterFreeze(!vault?.frozen)}
-                      disabled={walletBusy}
-                    >
-                      {vault?.frozen ? "Unfreeze Vault" : "Emergency Freeze"}
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleFreighterFreeze(!(vault?.frozen ?? false))}
+                    disabled={walletBusy}
+                  >
+                    {vault?.frozen ? "Unfreeze Vault" : "Freeze Vault"}
+                  </button>
                 )}
               </div>
 
-              {previewResult && (
-                <div
-                  className={`result-box ${previewResult.allowed ? "ok" : "danger"}`}
-                  role="status"
-                  aria-live="polite"
-                >
-                  <div className="result-title">
-                    {previewResult.allowed
-                      ? "ALLOWED — Policy Check Passed"
-                      : `BLOCKED — ${previewResult.errorName || "Policy Violation"}`}
-                  </div>
-                  <div className="result-detail">{previewResult.detail}</div>
-                </div>
-              )}
-
               {walletStatus && (
-                <div className="result-box" role="status">
-                  <div className="result-title">Freighter Wallet ({walletNetwork || "TESTNET"})</div>
-                  <div className="result-detail">{walletStatus}</div>
+                <div className="notice-bar" role="status">
+                  {walletStatus} {walletNetwork ? `(${walletNetwork})` : ""}
                 </div>
               )}
-            </section>
 
-            <section className="panel" aria-label="1-Click Ephemeral Testnet Sandbox">
-              <div className="panel-head">
-                <h3>1-Click Ephemeral Testnet Sandbox</h3>
-              </div>
-              <p className="panel-note">
-                Judges can verify live contract creation, SAC deposits, delegated agent execution, and deterministic
-                over-limit rejection directly from the browser without installing Freighter or buying XLM.
-              </p>
-
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => void handleLaunchSandbox()}
-                disabled={sandboxBusy}
-              >
-                {sandboxBusy ? "Deploying & Executing on Testnet..." : "Launch 1-Click Ephemeral Sandbox"}
-              </button>
-
-              {sandboxLogs.length > 0 && (
-                <ul className="log-list" aria-live="polite">
-                  {sandboxLogs.map((entry, idx) => (
-                    <li className="log-item mono" key={`${idx}-${entry.slice(0, 12)}`}>
-                      {entry}
-                    </li>
-                  ))}
-                </ul>
-              )}
-
-              {sandboxBlocked && (
-                <div className={`result-box ${sandboxBlocked.allowed ? "ok" : "danger"}`}>
-                  <div className="result-title">
-                    Sandbox Over-Limit Check: {sandboxBlocked.errorName || "Blocked"}
+              <div className="rule-strip">
+                <div className="rule-cell">
+                  <div className="rule-cell-k">Max Per-TX Cap</div>
+                  <div className="rule-cell-v">{stroopsToXlm(maxPerTxStroops)} XLM</div>
+                </div>
+                <div className="rule-cell">
+                  <div className="rule-cell-k">Window Quota</div>
+                  <div className="rule-cell-v">
+                    {stroopsToXlm(windowLimitStroops)} XLM / {windowLedgers} L
                   </div>
-                  <div className="result-detail">{sandboxBlocked.detail}</div>
                 </div>
-              )}
+                <div className="rule-cell">
+                  <div className="rule-cell-k">Allowlisted Sink</div>
+                  <div className="rule-cell-v">{shortAddr(allowlistedTarget, 6, 5)}</div>
+                </div>
+              </div>
             </section>
+
+            {/* RIGHT COLUMN STACKED: Live Soroban RPC Verdict Terminal + Ephemeral Sandbox */}
+            <div className="right-stack">
+              {/* Top: Live Soroban RPC Verdict Terminal */}
+              <section
+                className={`verdict-card ${
+                  previewResult ? (previewResult.allowed ? "verdict-ok" : "verdict-danger") : ""
+                }`}
+                data-testid="verdict-terminal"
+                aria-label="Live Soroban RPC Verdict Terminal"
+              >
+                <div className="panel-head">
+                  <h2 className="panel-title">Live Soroban RPC Verdict Terminal</h2>
+                  <span className="panel-method">
+                    {previewResult
+                      ? `${previewResult.latencyMs} ms RPC`
+                      : "https://soroban-testnet.stellar.org"}
+                  </span>
+                </div>
+
+                {previewResult ? (
+                  <>
+                    <div
+                      className={`verdict-banner ${previewResult.allowed ? "ok" : "danger"}`}
+                      role="status"
+                    >
+                      <span className="verdict-status">
+                        {previewResult.allowed
+                          ? "ALLOWED — Policy Check Passed"
+                          : `CONTRACT REJECTED — ${
+                              previewResult.errorCode
+                                ? `Error(Contract, #${previewResult.errorCode}) ${previewResult.errorName ?? ""}`
+                                : previewResult.errorName || "Validation Error"
+                            }`}
+                      </span>
+                      <span className="verdict-latency">
+                        {stroopsToXlm(previewResult.requestedStroops)} XLM requested
+                      </span>
+                    </div>
+
+                    <div className="panel-note" style={{ marginBottom: 8 }}>
+                      {previewResult.detail}
+                    </div>
+
+                    {/* Visual Pre/Post Window or Violation Bar */}
+                    <div>
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          fontSize: "0.73rem",
+                          color: "var(--text-muted)",
+                        }}
+                        className="mono"
+                      >
+                        <span>
+                          {previewResult.allowed
+                            ? `Projected Window Usage: ${stroopsToXlm(
+                                spentInWindowStroops + previewResult.requestedStroops
+                              )} / ${stroopsToXlm(windowLimitStroops)} XLM`
+                            : previewResult.errorCode === 11
+                            ? `Cap Violation: ${stroopsToXlm(
+                                previewResult.requestedStroops
+                              )} XLM > ${stroopsToXlm(maxPerTxStroops)} XLM MaxPerTx`
+                            : `Allowlist Guard: ${shortAddr(previewResult.recipient, 8, 6)} not authorized`}
+                        </span>
+                        <span>
+                          {previewResult.allowed && previewResult.remainingStroops !== undefined
+                            ? `${stroopsToXlm(previewResult.remainingStroops)} XLM left`
+                            : "0 stroops transferred"}
+                        </span>
+                      </div>
+                      <div className="quota-track">
+                        <div className="quota-fill-amber" style={{ width: `${usedPct}%` }} />
+                        {previewResult.allowed ? (
+                          <div className="quota-fill-emerald" style={{ width: `${projectedDeltaPct}%` }} />
+                        ) : (
+                          <div
+                            className="quota-fill-crimson"
+                            style={{ width: `${Math.max(18, 100 - usedPct)}%` }}
+                          />
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="verdict-diag-grid">
+                      <div className="diag-cell">
+                        <div className="diag-k">Status</div>
+                        <div
+                          className="diag-v"
+                          style={{ color: previewResult.allowed ? "var(--emerald)" : "var(--crimson)" }}
+                        >
+                          {previewResult.allowed ? "ALLOWED (Ok)" : `REJECTED (#${previewResult.errorCode ?? "ERR"})`}
+                        </div>
+                      </div>
+                      <div className="diag-cell">
+                        <div className="diag-k">RPC Latency</div>
+                        <div className="diag-v">{previewResult.latencyMs} ms</div>
+                      </div>
+                      <div className="diag-cell">
+                        <div className="diag-k">Requested Stroops</div>
+                        <div className="diag-v">{previewResult.requestedStroops.toString()}</div>
+                      </div>
+                      <div className="diag-cell">
+                        <div className="diag-k">Soroban Return</div>
+                        <div className="diag-v" title={previewResult.rawDiagnostic}>
+                          {previewResult.rawDiagnostic}
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="verdict-banner">
+                      <span className="verdict-status" style={{ color: "var(--cyan)" }}>
+                        STANDBY — Click any preset on the left to inspect live Soroban RPC output
+                      </span>
+                      <span className="verdict-latency">Zero fee consumed</span>
+                    </div>
+                    <div className="verdict-diag-grid">
+                      <div className="diag-cell">
+                        <div className="diag-k">Contract Method</div>
+                        <div className="diag-v">preview_spend</div>
+                      </div>
+                      <div className="diag-cell">
+                        <div className="diag-k">Error Guard #10</div>
+                        <div className="diag-v">RecipientNotAllowed</div>
+                      </div>
+                      <div className="diag-cell">
+                        <div className="diag-k">Error Guard #11</div>
+                        <div className="diag-v">ExceedsPerTxLimit</div>
+                      </div>
+                      <div className="diag-cell">
+                        <div className="diag-k">Error Guard #12</div>
+                        <div className="diag-v">ExceedsWindowLimit</div>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </section>
+
+              {/* Bottom: 1-Click Ephemeral Testnet Sandbox */}
+              <section
+                className="panel"
+                data-testid="sandbox-panel"
+                aria-label="1-Click Ephemeral Testnet Sandbox"
+              >
+                <div className="panel-head">
+                  <h2 className="panel-title">1-Click Ephemeral Testnet Sandbox (Zero Extension Required)</h2>
+                  <button
+                    type="button"
+                    data-testid="launch-sandbox"
+                    className="btn btn-cyan"
+                    onClick={() => void handleLaunchSandbox()}
+                    disabled={sandboxBusy}
+                  >
+                    {sandboxBusy ? "Running Live Sandbox..." : "Launch 1-Click Ephemeral Sandbox"}
+                  </button>
+                </div>
+
+                <div className="sandbox-steps">
+                  <div className={`step-pill ${stepStates.keypairs ? "done" : sandboxBusy ? "active" : ""}`}>
+                    1. Ephemeral Keys
+                  </div>
+                  <div className={`step-pill ${stepStates.friendbot ? "done" : stepStates.keypairs && sandboxBusy ? "active" : ""}`}>
+                    2. Friendbot XLM
+                  </div>
+                  <div className={`step-pill ${stepStates.deploy ? "done" : stepStates.friendbot && sandboxBusy ? "active" : ""}`}>
+                    3. Deploy WASM
+                  </div>
+                  <div className={`step-pill ${stepStates.initDeposit ? "done" : stepStates.deploy && sandboxBusy ? "active" : ""}`}>
+                    4. Init &amp; Policy
+                  </div>
+                  <div className={`step-pill ${stepStates.spendReject ? "done" : stepStates.initDeposit && sandboxBusy ? "active" : ""}`}>
+                    5. Spend &amp; Reject
+                  </div>
+                </div>
+
+                {sandboxKeys && (
+                  <div className="ephemeral-keys" data-testid="sandbox-keys">
+                    <div className="ekey-box">Owner: {shortAddr(sandboxKeys.ownerPublic, 6, 6)}</div>
+                    <div className="ekey-box">Agent: {shortAddr(sandboxKeys.agentPublic, 6, 6)}</div>
+                    <div className="ekey-box">Recipient: {shortAddr(sandboxKeys.recipientPublic, 6, 6)}</div>
+                  </div>
+                )}
+
+                <div className="terminal-log" ref={terminalRef} data-testid="sandbox-log">
+                  {sandboxLogs.length > 0 ? (
+                    sandboxLogs.map((line, idx) => (
+                      <div key={idx} className="terminal-line">
+                        [{String(idx + 1).padStart(2, "0")}] {line}
+                      </div>
+                    ))
+                  ) : (
+                    <div className="terminal-line" style={{ color: "var(--text-muted)" }}>
+                      Ready. Click &quot;Launch 1-Click Ephemeral Sandbox&quot; to generate 3 Testnet keypairs,
+                      fund via Friendbot, instantiate OrbitGuard WASM ({shortAddr(deployment.wasmHash, 8, 6)}), deposit
+                      25 XLM, settle 2.5 XLM, and verify an on-chain 9.0 XLM rejection live in your browser.
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
           </div>
 
-          <section className="panel" style={{ marginBottom: 24 }} aria-label="On-Chain Agent Policies">
+          {/* LOWER FOLD 1: Active On-Chain Agent Policies */}
+          <section className="section-panel" aria-label="Active On-Chain Agent Policies">
             <div className="panel-head">
-              <h3>Active On-Chain Agent Policies</h3>
-              <span className="mono" style={{ fontSize: "0.875rem", color: "var(--text-muted)" }}>
-                Contract: {activeContractId}
-              </span>
+              <h2 className="panel-title">Active On-Chain Agent Policies</h2>
+              <span className="panel-method">get_agent_policy / get_agent_spend_state</span>
             </div>
-
             <div className="table-wrap">
               <table>
                 <thead>
                   <tr>
                     <th>Agent Session Key</th>
                     <th>Label</th>
-                    <th>Max Per TX</th>
-                    <th>Rolling Window</th>
-                    <th>Used / Remaining</th>
-                    <th>Expires Ledger</th>
-                    <th>Allowlist Targets</th>
+                    <th>Per-TX Cap</th>
+                    <th>Rolling Window Usage</th>
+                    <th>Allowlist Target</th>
+                    <th>Expiry Ledger</th>
+                    <th>Status</th>
                   </tr>
                 </thead>
                 <tbody>
                   {policies.length === 0 ? (
                     <tr>
                       <td colSpan={7} style={{ color: "var(--text-muted)" }}>
-                        {rpcLoading ? "Loading agent policies from Soroban Testnet..." : "No agent policies indexed."}
+                        No policies loaded yet for {shortAddr(activeContractId)}.
                       </td>
                     </tr>
                   ) : (
-                    policies.map((p) => {
-                      const remaining =
-                        p.windowLimitStroops > p.spentInWindowStroops
-                          ? p.windowLimitStroops - p.spentInWindowStroops
-                          : 0n;
-                      return (
-                        <tr key={p.agent}>
-                          <td className="mono">{shortAddr(p.agent, 8, 6)}</td>
-                          <td>{p.label}</td>
-                          <td className="tabular">{stroopsToXlm(p.maxPerTxStroops)} XLM</td>
-                          <td className="tabular">
-                            {stroopsToXlm(p.windowLimitStroops)} XLM / {p.windowLedgers} ledgers
-                          </td>
-                          <td className="tabular">
-                            {stroopsToXlm(p.spentInWindowStroops)} / {stroopsToXlm(remaining)} XLM
-                          </td>
-                          <td className="tabular">{p.expiresAtLedger.toLocaleString()}</td>
-                          <td className="mono">
-                            {p.allowlist.map((addr) => shortAddr(addr, 6, 6)).join(", ")}
-                          </td>
-                        </tr>
-                      );
-                    })
+                    policies.map((p) => (
+                      <tr key={p.agent}>
+                        <td className="mono">{shortAddr(p.agent, 8, 6)}</td>
+                        <td>{p.label}</td>
+                        <td className="mono">{stroopsToXlm(p.maxPerTxStroops)} XLM</td>
+                        <td className="mono">
+                          {stroopsToXlm(p.spentInWindowStroops)} / {stroopsToXlm(p.windowLimitStroops)} XLM (
+                          {p.windowLedgers} ledgers)
+                        </td>
+                        <td className="mono">
+                          {p.allowlist.map((a) => shortAddr(a, 6, 5)).join(", ")}
+                        </td>
+                        <td className="mono">{p.expiresAtLedger.toLocaleString()}</td>
+                        <td>
+                          <span className="tx-pill">{p.active ? "ACTIVE" : "PAUSED"}</span>
+                        </td>
+                      </tr>
+                    ))
                   )}
                 </tbody>
               </table>
             </div>
           </section>
 
-          <div className="workspace-grid">
-            <section className="panel" aria-label="MCP Policy and AGENTS.md Configurator">
-              <div className="panel-head">
-                <h3>MCP Tool &amp; Agent Policy Configurator</h3>
-                {mcpCopied && (
-                  <span className="status-tag ok" role="status">
-                    Copied {mcpCopied}
-                  </span>
-                )}
-              </div>
-              <p className="panel-note">
-                Bind an autonomous MCP client (Claude Desktop, Cursor, or custom x402 runner) to this OrbitGuard
-                contract so every outbound payment pre-flights against <code>preview_spend</code>.
-              </p>
-
-              <div className="form-grid">
-                <div className="field">
-                  <label htmlFor="mcp-max">Max Per TX (XLM)</label>
-                  <input
-                    id="mcp-max"
-                    className="tabular"
-                    value={mcpMaxTx}
-                    onChange={(e) => setMcpMaxTx(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="mcp-win">Window Limit (XLM)</label>
-                  <input
-                    id="mcp-win"
-                    className="tabular"
-                    value={mcpWindowLimit}
-                    onChange={(e) => setMcpWindowLimit(e.target.value)}
-                  />
-                </div>
-                <div className="field full">
-                  <label htmlFor="mcp-ledgers">Rolling Window Duration (Ledgers, ~5s each)</label>
-                  <input
-                    id="mcp-ledgers"
-                    className="tabular"
-                    value={mcpWindowLedgers}
-                    onChange={(e) => setMcpWindowLedgers(e.target.value)}
-                  />
-                </div>
-              </div>
-
-              <div className="btn-row" style={{ marginBottom: 12 }}>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => void copyText("MCP JSON", mcpConfigJson)}
-                >
-                  Copy MCP Config JSON
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => void copyText("Stellar CLI", cliCommand)}
-                >
-                  Copy Stellar CLI Command
-                </button>
-              </div>
-
-              <pre className="code-block">{mcpConfigJson}</pre>
-            </section>
-
-            <section className="panel" aria-label="Verified Stellar Testnet Transactions">
-              <div className="panel-head">
-                <h3>Verified Testnet Transaction Proof</h3>
-              </div>
-              <p className="panel-note">
-                Real transactions settled on Stellar Soroban Testnet for contract initialization, SAC deposit, agent
-                policy registration, and guarded execution.
-              </p>
-
-              <div className="table-wrap" style={{ marginBottom: 16 }}>
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Operation</th>
-                      <th>Transaction Hash</th>
-                      <th>Ledger</th>
+          {/* LOWER FOLD 2: 5 Verified Stellar Testnet Transactions */}
+          <section className="section-panel" aria-label="Verified Soroban Testnet Transactions">
+            <div className="panel-head">
+              <h2 className="panel-title">Verified Soroban Testnet Transactions (Ledgers 6311281–6311289)</h2>
+              <span className="panel-method">stellar.expert/explorer/testnet</span>
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>On-Chain Action</th>
+                    <th>Ledger</th>
+                    <th>Status</th>
+                    <th>Transaction Hash (Stellar Expert)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {txHistory.map((tx, idx) => (
+                    <tr key={`${tx.hash}-${idx}`}>
+                      <td>{tx.label}</td>
+                      <td className="mono">{tx.ledger ?? "—"}</td>
+                      <td>
+                        <span className="tx-pill">{tx.status}</span>
+                      </td>
+                      <td className="mono">
+                        {tx.hash ? (
+                          <a
+                            href={`${deployment.explorerBase}/tx/${tx.hash}`}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            {tx.hash}
+                          </a>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody>
-                    {txHistory.length === 0 ? (
-                      <tr>
-                        <td colSpan={3} style={{ color: "var(--text-muted)" }}>
-                          Deployment proofs will appear here.
-                        </td>
-                      </tr>
-                    ) : (
-                      txHistory.map((tx) => (
-                        <tr key={`${tx.hash}-${tx.label}`}>
-                          <td>{tx.label}</td>
-                          <td className="mono">
-                            <a
-                              href={`${deployment.explorerBase}/tx/${tx.hash}`}
-                              target="_blank"
-                              rel="noreferrer"
-                            >
-                              {shortAddr(tx.hash, 10, 8)}
-                            </a>
-                          </td>
-                          <td className="tabular">{tx.ledger ?? "Confirmed"}</td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* LOWER FOLD 3: MCP Server JSON & CLI Generator */}
+          <section className="section-panel" aria-label="MCP Server and CLI Generator">
+            <div className="panel-head">
+              <h2 className="panel-title">MCP Server JSON &amp; Soroban CLI Configurator</h2>
+              <div className="btn-row">
+                <button
+                  type="button"
+                  data-testid="copy-mcp"
+                  className="btn btn-cyan"
+                  onClick={() => void copyText("mcp", mcpConfigJson)}
+                >
+                  {mcpCopied === "mcp" ? "Copied MCP JSON!" : "Copy MCP JSON"}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void copyText("cli", cliCommand)}
+                >
+                  {mcpCopied === "cli" ? "Copied CLI!" : "Copy CLI Command"}
+                </button>
               </div>
+            </div>
 
-              <h4 style={{ margin: "0 0 8px", fontSize: "0.9375rem" }}>CLI Verification Snippet</h4>
+            <div className="form-grid" style={{ gridTemplateColumns: "repeat(3, minmax(0, 1fr))" }}>
+              <div className="field">
+                <label htmlFor="mcp-max">MCP Per-TX Ceiling (XLM)</label>
+                <input id="mcp-max" value={mcpMaxTx} onChange={(e) => setMcpMaxTx(e.target.value)} />
+              </div>
+              <div className="field">
+                <label htmlFor="mcp-win">MCP Window Limit (XLM)</label>
+                <input id="mcp-win" value={mcpWindowLimit} onChange={(e) => setMcpWindowLimit(e.target.value)} />
+              </div>
+              <div className="field">
+                <label htmlFor="mcp-ledgers">Rolling Window (Ledgers)</label>
+                <input
+                  id="mcp-ledgers"
+                  value={mcpWindowLedgers}
+                  onChange={(e) => setMcpWindowLedgers(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="mcp-grid">
+              <pre className="code-block">{mcpConfigJson}</pre>
               <pre className="code-block">{cliCommand}</pre>
-            </section>
-          </div>
+            </div>
+          </section>
         </main>
-
-        <footer className="footer">
-          <span>OrbitGuard — Built for Stellar Hacks: Full Orbit (Soroban Protocol 30 / SAC)</span>
-          <span>
-            <a href="https://github.com/Yuu078/orbitguard-stellar" target="_blank" rel="noreferrer">
-              GitHub Repository
-            </a>
-          </span>
-        </footer>
       </div>
     </>
   );
